@@ -1,16 +1,22 @@
-name: Build onui9krnl
+name: Build BenlyKRNL v5 - c2s
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: benlykrnl-c2s-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Galaxy Note 20 Ultra 5G (c2s)
     runs-on: ubuntu-24.04
-
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [c2s, c2slte, c1s, c1slte, z3s, y2s, y2slte, x1s, x1slte]
+    timeout-minutes: 180
+    env:
+      TARGET: c2s
 
     steps:
       - name: Checkout source
@@ -18,41 +24,147 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up build environment
-        run: |
-          sudo apt-mark hold linux-azure linux-image-azure linux-headers-azure linux-modules-extra-azure
-          sudo apt update
-          DEBIAN_FRONTEND=noninteractive sudo apt install -yq \
-            p7zip-full jq attr ccache clang ffmpeg golang \
-            libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev libpcre2-dev \
-            libzstd-dev lld protobuf-compiler webp \
-            curl xxd patchelf flex bison libarchive-tools build-essential pcre2-utils
-          sudo modprobe erofs f2fs
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          kernel="$(uname -r)"
-          if (( ${kernel%%.*} < 7 )); then
-            sudo apt-get update
-            sudo apt-get install --yes "linux-modules-extra-${kernel}"
-          fi
-          sudo modprobe vcan
-    
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /opt/ghc
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc
           sudo apt clean
+          df -h
 
-      - name: Make build script executable
-        run: chmod +x build.sh
-
-      - name: Build kernel (${{ matrix.target }})
+      - name: Install build dependencies
         run: |
-          ./build.sh -m ${{ matrix.target }} -k y -r n
+          sudo apt-get update
+          sudo apt-get install -y \
+            p7zip-full jq attr ccache clang ffmpeg golang \
+            libbrotli-dev libgtest-dev libprotobuf-dev libunwind-dev \
+            libpcre2-dev libzstd-dev lld protobuf-compiler webp \
+            curl xxd patchelf flex bison libarchive-tools build-essential \
+            pcre2-utils bc libssl-dev libelf-dev libncurses-dev llvm \
+            cpio gzip lz4 zip unzip python3 device-tree-compiler \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Upload artifact (${{ matrix.target }})
+      - name: Validate source and fstab
+        run: |
+          test -f arch/arm64/configs/c2s.config
+          test -f arch/arm64/configs/exynos9830_defconfig
+          test -f arch/arm64/configs/ksu.config
+          test -f arch/arm64/configs/ksu_manual.config
+          test -f build/dtconfigs/c2s.cfg
+          git rev-parse HEAD
+          git submodule status --recursive
+          grep '^CONFIG_LOCALVERSION=' arch/arm64/configs/exynos9830_defconfig
+          python3 - <<'PY'
+          from pathlib import Path
+          mounts = set()
+          for i, raw in enumerate(Path("build/ramdisk/fstab.exynos990").read_text().splitlines(), 1):
+              line = raw.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              fields = line.split()
+              if len(fields) != 5:
+                  raise SystemExit(f"Invalid fstab line {i}: {line}")
+              _, mount, fs, _, flags = fields
+              if mount == "/system_ext":
+                  raise SystemExit("Standalone system_ext mount is incompatible with this ROM layout")
+              if fs == "erofs" and "first_stage_mount" in flags.split(","):
+                  mounts.add(mount)
+          missing = {"/system", "/vendor", "/product", "/odm"} - mounts
+          if missing:
+              raise SystemExit(f"Missing EROFS first-stage mounts: {missing}")
+          print("c2s source fstab validated")
+          PY
+
+      - name: Build BenlyKRNL v5
+        run: |
+          set -o pipefail
+          chmod +x build.sh
+          ./build.sh -m "$TARGET" -k y -r n 2>&1 | tee kernel-build.log
+
+      - name: Validate kernel configuration
+        run: |
+          test -s out/.config
+          for option in CONFIG_MODEL_C2S CONFIG_EROFS_FS CONFIG_F2FS_FS \
+            CONFIG_SECURITY_SELINUX CONFIG_KSU CONFIG_KSU_MANUAL_HOOK
+          do
+            grep -qx "${option}=y" out/.config
+          done
+          cp out/.config build/out/c2s/kernel.config
+
+      - name: Validate generated images and package
+        run: |
+          cd build/out/c2s
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          import gzip
+          import zipfile
+          import hashlib
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          for name in ("boot.img", "dtbo.img", "dtb.img", "Image", "ramdisk.cpio.gz"):
+              require(Path(name).is_file() and Path(name).stat().st_size > 0, f"Missing/empty {name}")
+          boot = Path("boot.img").read_bytes()
+          dtbo = Path("dtbo.img").read_bytes()
+          require(len(boot) <= 61865984, "Boot image exceeds observed c2s partition size")
+          require(len(dtbo) <= 8388608, "DTBO image exceeds observed c2s partition size")
+          require(boot[:8] == b"ANDROID!" and len(boot) >= 1660, "Invalid boot image")
+          kernel_size, ramdisk_size = struct.unpack_from("<II", boot, 8)[0], struct.unpack_from("<I", boot, 16)[0]
+          page, version = struct.unpack_from("<II", boot, 36)
+          require(page == 2048 and version == 2, "Unexpected boot page size or header version")
+          offset = page + ((kernel_size + page - 1) // page) * page
+          require(kernel_size > 0 and ramdisk_size > 0 and offset + ramdisk_size <= len(boot), "Invalid ramdisk bounds")
+          ramdisk = boot[offset:offset + ramdisk_size]
+          require(ramdisk == Path("ramdisk.cpio.gz").read_bytes(), "Boot ramdisk differs from generated ramdisk")
+          require(gzip.decompress(ramdisk).startswith(b"070701"), "Invalid gzip/newc ramdisk")
+          require(dtbo[:4] == bytes.fromhex("d7b7ab1e"), "Invalid DTBO magic")
+          packages = list(Path(".").glob("*.zip"))
+          require(len(packages) == 1, "Expected exactly one flashable ZIP")
+          with zipfile.ZipFile(packages[0]) as z:
+              require(z.testzip() is None, "ZIP CRC verification failed")
+              for name, expected in (("files/boot.img", boot), ("files/dtbo.img", dtbo)):
+                  require(hashlib.sha256(z.read(name)).digest() == hashlib.sha256(expected).digest(),
+                          f"Packaged image differs: {name}")
+          print("Boot header, ramdisk, DTBO, partition bounds and ZIP validated")
+          PY
+          sha256sum boot.img dtbo.img dtb.img Image kernel.config *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Save build information
+        run: |
+          {
+            echo "Target: c2s"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Build date: $(date -u)"
+            git submodule status --recursive
+          } > build/out/c2s/BUILD_INFO.txt
+
+      - name: Upload kernel
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-${{ matrix.target }}
-          path: build/out/${{ matrix.target }}/*.zip
+          name: BenlyKRNL-v5-c2s-${{ github.run_number }}
+          path: |
+            build/out/c2s/*.zip
+            build/out/c2s/boot.img
+            build/out/c2s/dtbo.img
+            build/out/c2s/dtb.img
+            build/out/c2s/Image
+            build/out/c2s/kernel.config
+            build/out/c2s/BUILD_INFO.txt
+            build/out/c2s/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-build-log
+          path: kernel-build.log
+          if-no-files-found: ignore
